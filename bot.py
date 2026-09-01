@@ -27,6 +27,7 @@ import pywikibot
 
 from fotografia import FotografiaHandler
 from handlers import SzablonHandler
+from lock import LockBusy, run_lock
 from notifications import NotificationManager
 from parsing import (
     build_template_start_regex,
@@ -224,7 +225,15 @@ def persist_write(parent_page, write, width, total_writes):
     return True
 
 
-def main(new_only=False, send_summary=False, migrate=False):
+def log_end(start, status=''):
+    end = datetime.now()
+    suffix = f" {status}" if status else ''
+    pywikibot.output(
+        f"==== KONIEC {end.isoformat(timespec='seconds')} czas={end - start}{suffix} ===="
+    )
+
+
+def main(new_only=False, send_summary=False, migrate=False, wait_for_lock=0):
     start = datetime.now()
     flags = []
     if migrate:
@@ -236,6 +245,24 @@ def main(new_only=False, send_summary=False, migrate=False):
     flags_str = ' '.join(flags) if flags else '(brak flag)'
     pywikibot.output(f"==== START {start.isoformat(timespec='seconds')} {flags_str} ====")
 
+    try:
+        with run_lock(wait=wait_for_lock, info=flags_str):
+            run(new_only=new_only, send_summary=send_summary, migrate=migrate)
+    except LockBusy as exc:
+        # Not an error: the other job is already doing this sweep. Exiting 0
+        # keeps Toolforge from flagging the job as failed and keeps the failure
+        # email for real failures.
+        pywikibot.output(f"Pomijam przebieg — {exc}")
+        log_end(start, 'POMINIĘTO')
+        return
+    except Exception:
+        log_end(start, 'BŁĄD')
+        raise
+
+    log_end(start)
+
+
+def run(new_only=False, send_summary=False, migrate=False):
     notif = NotificationManager(enabled=EMAIL_NOTIFICATIONS and not DEBUG and not migrate)
     try:
         site = pywikibot.Site('pl', 'wikipedia')
@@ -309,17 +336,7 @@ def main(new_only=False, send_summary=False, migrate=False):
             notif.finish(send_email=send_summary, site=site)
     except Exception as exc:
         notif.send_failure(exc)
-        end = datetime.now()
-        pywikibot.output(
-            f"==== KONIEC {end.isoformat(timespec='seconds')} "
-            f"czas={end - start} BŁĄD ===="
-        )
         raise
-
-    end = datetime.now()
-    pywikibot.output(
-        f"==== KONIEC {end.isoformat(timespec='seconds')} czas={end - start} ===="
-    )
 
 
 if __name__ == '__main__':
@@ -339,8 +356,23 @@ if __name__ == '__main__':
         action='store_true',
         help="Populate the database from the current wiki state without re-rendering pages.",
     )
+    parser.add_argument(
+        '--wait-for-lock',
+        type=float,
+        default=0,
+        metavar='SECONDS',
+        help="Wait up to SECONDS for a concurrent run to finish instead of skipping this one. "
+             "Use it for the daily --summary job, which owns the digest email and must not be "
+             "dropped; the hourly job is redundant when another run is active, so it defaults "
+             "to skipping.",
+    )
     args = parser.parse_args()
     try:
-        main(new_only=args.new_only, send_summary=args.summary, migrate=args.migrate)
+        main(
+            new_only=args.new_only,
+            send_summary=args.summary,
+            migrate=args.migrate,
+            wait_for_lock=args.wait_for_lock,
+        )
     except KeyboardInterrupt:
         pass

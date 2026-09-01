@@ -153,6 +153,8 @@ source). Change params by editing the template, not the marker. Subpages stay fu
   template was found on), `mentee_membership` (per-mentor
   mentee roster with `first_seen` / `last_seen`), `digest_meta` (last sent digest timestamp).
   `update_mentor(...)` atomically reconciles the roster and returns the `(added, removed)` sets.
+- `lock.py` — `run_lock()`, the cross-process mutex that keeps two overlapping runs from editing
+  the same page (see [Run locking](#run-locking)). Unit-tested by `test_lock.py`.
 - `state.py` — legacy generic JSON store; currently unused, kept for reference.
 - `parsing.py` — `find_template_in_text` (brace-counting template locator) and `parse_params`
   (top-level `|` / first `=` split that respects nested `{{...}}` and `[[...]]`). Pure stdlib;
@@ -238,6 +240,10 @@ python bot.py --new-only   # incremental: skip pages whose params + mentee list
 python bot.py --summary    # full update + email the accumulated digest, then clear the log
 python bot.py --migrate    # populate ~/state/bot.db from the current wiki state
                            # without re-rendering anything (one-off bootstrap)
+
+python bot.py --summary --wait-for-lock 3600
+                           # wait up to an hour for a concurrent run to finish
+                           # instead of skipping this one (see Run locking)
 ```
 
 After deploying or upgrading the bot for the first time on a host where pages were rendered by a
@@ -258,6 +264,41 @@ pages exist; otherwise it re-renders and updates the DB. Each commit logs `Zmian
 
 The daily digest reads `mentee_membership.first_seen >= digest_meta.last_digest_time` and
 appends a "Nowi podopieczni" section listing newcomers per mentor since the previous digest.
+
+### Run locking
+
+Toolforge starts scheduled jobs when it sees fit, not at the minute in the cron expression, so the
+hourly and daily jobs can overlap. When they did, both fetched the same page, both saved it, and
+the loser's save was rejected with `EditConflictError` (visible in the digest as
+`Pomoc:Przewodnicy/Podopieczni/… index=4: EditConflictError`).
+
+Every run therefore takes an exclusive lock on `~/state/bot.lock` for its whole duration. The lock
+is at *run* level, not per page, because the two jobs do not merely collide on individual pages —
+they duplicate the entire sweep, replica queries included. Serializing the run removes the conflict
+and the wasted work at once, with no lock table or stale-entry expiry to maintain.
+
+What a blocked run does depends on `--wait-for-lock SECONDS`:
+
+| | behaviour when another run holds the lock |
+| --- | --- |
+| default (`0`) | log `Pomijam przebieg`, exit 0, touch nothing |
+| `--wait-for-lock N` | retry for up to N seconds, then give up the same way |
+
+The hourly `--new-only` job uses the default: if another run is already sweeping, this one is
+redundant. The daily `--summary` job passes `--wait-for-lock` because it owns the digest email and
+the `digest_meta.last_digest_time` bookkeeping, and silently dropping it would skip a day's
+notifications. Skipping exits 0 on purpose — a non-zero exit would make Toolforge report the job
+as failed and mask real failures.
+
+The lock uses `fcntl.lockf` (POSIX record locks) rather than `flock`, because the jobs run in
+separate Kubernetes pods against an NFS-mounted tool home: NFS forwards POSIX locks to the server
+unconditionally, while `flock` is emulated client-side and depends on the mount's `local_lock`
+option. The kernel releases the lock when the holder exits — including a hard kill — so a crashed
+run cannot wedge the bot behind a stale lock file. While held, the file contains the holder's PID,
+host, start time and flags, which is what a blocked run reports in its log line.
+
+Note that the lock only excludes *bot* runs. A human editing a monitored page while the bot has it
+loaded can still produce an edit conflict; that case is reported as an error like any other.
 
 ### Email notifications
 
@@ -320,8 +361,12 @@ toolforge-jobs run wikizeit-hourly \
 toolforge-jobs run wikizeit-daily \
   --image python3.11 \
   --schedule '0 0 * * *' \
-  --command '/data/project/wikizeit-bot/bot/venv/bin/python /data/project/wikizeit-bot/bot/bot.py --summary'
+  --command '/data/project/wikizeit-bot/bot/venv/bin/python /data/project/wikizeit-bot/bot/bot.py --summary --wait-for-lock 3600'
 ```
+
+Toolforge fires these when it schedules them, not at the minute given, so the two can overlap. The
+hourly job skips itself when the daily one is running; the daily job waits instead, because it must
+not be dropped — see [Run locking](#run-locking).
 
 Keep `user-config.py` and `user-password.py` in `/data/project/wikizeit-bot/` (outside the repo)
 and pass `--env PYWIKIBOT_DIR=/data/project/wikizeit-bot` to the jobs command so pywikibot finds
@@ -332,8 +377,9 @@ them.
 `.github/workflows/deploy.yaml` runs on every push and pull request to `master`:
 
 1. **test** — installs `requirements.txt` on Python 3.11 (matching the Toolforge image) and runs
-   `python -m unittest test_parsing.py test_notifications.py`. `PYWIKIBOT_NO_USER_CONFIG=1` is set
-   because `notifications.py` imports `pywikibot` at load time and CI has no `user-config.py`.
+   `make test`, the same command used locally. `PYWIKIBOT_NO_USER_CONFIG=1` is set (by the
+   Makefile) because `notifications.py` imports `pywikibot` at load time and CI has no
+   `user-config.py`.
 2. **deploy** — `needs: test`, so it only runs when the tests pass, and only on `master`. It SSHes
    into the Toolforge bastion and, as the tool account, pulls the latest code (`git pull --ff-only`),
    reinstalls dependencies (`$HOME/pvenv/bin/pip install -r requirements.txt`), and applies any
