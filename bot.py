@@ -27,6 +27,7 @@ import pywikibot
 
 from fotografia import FotografiaHandler
 from handlers import SzablonHandler
+from instalacje_skryptu import InstalacjeSkryptuHandler
 from lock import LockBusy, run_lock
 from notifications import NotificationManager
 from parsing import (
@@ -68,6 +69,7 @@ CATEGORY = 'Kategoria:Strony monitorowane przez bota WikiZEIT'
 HANDLERS = [
     MenteesHandler(),
     FotografiaHandler(),
+    InstalacjeSkryptuHandler(),
     SzablonHandler(),
 ]
 HANDLERS_BY_NAME = {h.template_name.lower(): h for h in HANDLERS}
@@ -300,7 +302,7 @@ def run(new_only=False, send_summary=False, migrate=False):
                 total_writes = len(writes)
                 all_ok = True
                 for write in writes:
-                    if write.index == 1:
+                    if write.index == 1 and not write.raw:
                         prefix_clean = prefix.rstrip('\n')
                         suffix_clean = suffix.lstrip('\n')
                         parts = []

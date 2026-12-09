@@ -124,6 +124,20 @@ source). Change params by editing the template, not the marker. Subpages stay fu
 
   Files are fetched from the Wikimedia Commons SQL replica, so this template only works on
   Toolforge.
+- **`{{Instalacje skryptu|nazwa=<etykieta>|ścieżka=<pełny tytuł skryptu>}}`** — reports how many
+  Polish Wikipedia users have the user script at `ścieżka` installed. `nazwa` is a human-readable
+  label only (not used for matching). Unlike every other handler, the bot's output is a parameter
+  written **into the template invocation itself**: it adds or refreshes `licznik=<n>` at the end,
+  e.g. `{{Instalacje skryptu|nazwa=CitationHelper |ścieżka=Wikipedysta:Jcubic/citationHelper.js}}`
+  becomes `{{Instalacje skryptu|nazwa=CitationHelper
+  |ścieżka=Wikipedysta:Jcubic/citationHelper.js |licznik=5}}`. No marker-delimited content block
+  is used — there's nothing to render below the template. The count is the number of distinct
+  users whose tracked skin script (`user_scripts`, populated by `userscripts.py`) has a live, not
+  commented-out, `importScript('<ścieżka>')` or `mw.loader.load('<url containing ścieżka>')` call
+  (see `script_usage.py`). Only the `licznik` part of the invocation is rewritten — everything
+  else, including existing whitespace, is left byte-for-byte untouched. Assumes one `{{Instalacje
+  skryptu}}` invocation per page, same as every other handler assumes one managed template per
+  page.
 - **`{{Wikipedysta:WikiZEITBot/szablon}}`** — no-op test slot. The bot recognizes it and does
   nothing. Reserved for new handlers under development.
 
@@ -132,7 +146,10 @@ source). Change params by editing the template, not the marker. Subpages stay fu
 - `bot.py` — controller. Scans the category, matches the regex generated from registered
   handlers, parses params, calls `handler.handle(...)`, and persists each returned `PageWrite`.
 - `handlers.py` — `TemplateHandler`, `PaginatedHandler` (chunking + main/sub envelopes),
-  `NoOpHandler`, and the `PageWrite` dataclass.
+  `NoOpHandler`, and the `PageWrite` dataclass. `PageWrite.raw` (default `False`) lets a handler
+  opt out of the usual prefix + begin-marker + body + end-marker + suffix composition and supply
+  the complete final page text itself — used by `InstalacjeSkryptuHandler`, whose output is a
+  template parameter rather than marker-delimited content below the template.
 - `podopieczni.py` — `MenteesHandler` and all mentee-specific code (mentee fetch, user-info via
   API or SQL, eligibility filter, render template).
 - `notifications.py` — `NotificationManager`: tracks per-run counters, appends each run to
@@ -176,6 +193,19 @@ source). Change params by editing the template, not the marker. Subpages stay fu
   pages, so it can't deadlock with `bot.py`'s edit-conflict concern, but must still not race itself
   over `bot.db`). Unit-tested by `test_userscripts.py` (pure title/diff logic) and `test_db.py`
   (the two new tables).
+- `script_usage.py` — `count_installations(title)`: counts the distinct users (and lists their
+  pages) whose stored `user_scripts` content has a live, not commented-out, `importScript(title)`
+  or `mw.loader.load(<url containing title>)` call. `strip_comments()` is a small state machine
+  that removes `//` and `/* */` comments while respecting string literals, so a URL like
+  `mw.loader.load('https://...')` isn't mistaken for a line comment. Backs both `usage.py` (ad hoc
+  CLI lookups: `./usage.py "<tytuł>" [--db <path>]`) and `instalacje_skryptu.py`. Unit-tested by
+  `test_script_usage.py`.
+- `instalacje_skryptu.py` — `InstalacjeSkryptuHandler`, the `{{Instalacje skryptu}}` handler (see
+  [Supported wiki-side templates](#supported-wiki-side-templates)). Rewrites only the `licznik=`
+  parameter of its own template invocation in place, locating it with
+  `parsing.find_template_in_text`; everything else on the page, including the rest of the
+  invocation's formatting, is left untouched. Returns a `PageWrite(raw=True)` — see `handlers.py`
+  below. Unit-tested by `test_instalacje_skryptu.py`.
 - `state.py` — legacy generic JSON store; currently unused, kept for reference.
 - `parsing.py` — `find_template_in_text` (brace-counting template locator) and `parse_params`
   (top-level `|` / first `=` split that respects nested `{{...}}` and `[[...]]`). Pure stdlib;

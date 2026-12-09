@@ -7,7 +7,7 @@
 .PHONY: test lint install
 
 test:
-	PYWIKIBOT_NO_USER_CONFIG=1 python -m unittest test_parsing.py test_notifications.py test_db.py test_lock.py test_userscripts.py
+	PYWIKIBOT_NO_USER_CONFIG=1 python -m unittest test_parsing.py test_notifications.py test_db.py test_lock.py test_userscripts.py test_script_usage.py test_instalacje_skryptu.py
 
 lint:
 	ruff check .

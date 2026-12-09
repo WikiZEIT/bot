@@ -25,6 +25,12 @@ class PageWrite:
     body: str
     summary: str
     scope: Optional[str] = None  # used as subdirectory in DEBUG file output
+    # When True, `body` is already the complete final page text and the
+    # controller must save it as-is, skipping the usual prefix + begin-marker
+    # + body + end-marker + suffix composition. For handlers (like
+    # InstalacjeSkryptuHandler) whose output IS a template param rather than
+    # marker-delimited content below it.
+    raw: bool = False
 
 
 class TemplateHandler:
