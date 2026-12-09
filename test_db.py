@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 import db
 
@@ -74,6 +75,87 @@ class PageUrlTests(unittest.TestCase):
         # Same final version set, and the second run raises nothing.
         self.assertEqual(first, second)
         self.assertEqual(first, sorted(v for v, _ in db.MIGRATIONS))
+
+
+class UserScriptsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig_dir, self._orig_path = db.DB_DIR, db.DB_PATH
+        db.DB_DIR = self.tmp
+        db.DB_PATH = os.path.join(self.tmp, 'bot.db')
+        db.run_migrations()
+
+    def tearDown(self):
+        db.DB_DIR, db.DB_PATH = self._orig_dir, self._orig_path
+        shutil.rmtree(self.tmp)
+
+    def test_upsert_and_get_revisions(self):
+        db.upsert_user_script(
+            title='Wikipedysta:Foo/common.js', username='Foo', script_type='common.js',
+            page_id=1, rev_id=100, rev_timestamp='20260101000000', content='// x',
+        )
+        self.assertEqual(
+            db.get_user_script_revisions(), {'Wikipedysta:Foo/common.js': 100}
+        )
+
+    def test_upsert_overwrites_existing_row(self):
+        db.upsert_user_script(
+            title='Wikipedysta:Foo/common.js', username='Foo', script_type='common.js',
+            page_id=1, rev_id=100, rev_timestamp='20260101000000', content='// old',
+        )
+        db.upsert_user_script(
+            title='Wikipedysta:Foo/common.js', username='Foo', script_type='common.js',
+            page_id=1, rev_id=200, rev_timestamp='20260102000000', content='// new',
+        )
+        self.assertEqual(
+            db.get_user_script_revisions(), {'Wikipedysta:Foo/common.js': 200}
+        )
+
+    def test_delete_user_scripts(self):
+        db.upsert_user_script(
+            title='Wikipedysta:Foo/common.js', username='Foo', script_type='common.js',
+            page_id=1, rev_id=100, rev_timestamp='20260101000000', content='// x',
+        )
+        db.delete_user_scripts(['Wikipedysta:Foo/common.js'])
+        self.assertEqual(db.get_user_script_revisions(), {})
+
+    def test_delete_user_scripts_noop_on_empty(self):
+        db.delete_user_scripts([])  # must not raise
+
+
+class UserActivityTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self._orig_dir, self._orig_path = db.DB_DIR, db.DB_PATH
+        db.DB_DIR = self.tmp
+        db.DB_PATH = os.path.join(self.tmp, 'bot.db')
+        db.run_migrations()
+
+    def tearDown(self):
+        db.DB_DIR, db.DB_PATH = self._orig_dir, self._orig_path
+        shutil.rmtree(self.tmp)
+
+    def test_upsert_and_list_usernames(self):
+        db.upsert_user_activity('Foo', '20260101000000')
+        db.upsert_user_activity('Bar', None)
+        self.assertEqual(db.get_activity_usernames(), {'Foo', 'Bar'})
+
+    def test_delete_user_activity(self):
+        db.upsert_user_activity('Foo', '20260101000000')
+        db.delete_user_activity(['Foo'])
+        self.assertEqual(db.get_activity_usernames(), set())
+
+    def test_delete_user_activity_noop_on_empty(self):
+        db.delete_user_activity([])  # must not raise
+
+    def test_active_user_count(self):
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(days=5)).strftime('%Y%m%d%H%M%S')
+        old = (now - timedelta(days=400)).strftime('%Y%m%d%H%M%S')
+        db.upsert_user_activity('Recent', recent)
+        db.upsert_user_activity('Old', old)
+        db.upsert_user_activity('Never', None)
+        self.assertEqual(db.get_active_user_count(days=30), 1)
 
 
 if __name__ == '__main__':

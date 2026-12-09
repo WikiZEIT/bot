@@ -19,7 +19,7 @@ import json
 import os
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 DB_DIR = os.path.expanduser('~/state')
@@ -73,9 +73,32 @@ def _migration_002_add_page_url(conn):
         conn.execute("ALTER TABLE mentor_params ADD COLUMN page_url TEXT")
 
 
+_MIGRATION_003_USER_SCRIPTS = """
+CREATE TABLE IF NOT EXISTS user_scripts (
+    title TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    script_type TEXT NOT NULL,
+    page_id INTEGER NOT NULL,
+    rev_id INTEGER NOT NULL,
+    rev_timestamp TEXT NOT NULL,
+    content TEXT,
+    updated TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_scripts_username ON user_scripts(username);
+
+CREATE TABLE IF NOT EXISTS user_activity (
+    username TEXT PRIMARY KEY,
+    last_edit TEXT,
+    updated TEXT NOT NULL
+);
+"""
+
+
 MIGRATIONS = [
     (1, _MIGRATION_001_BASE),
     (2, _migration_002_add_page_url),
+    (3, _MIGRATION_003_USER_SCRIPTS),
 ]
 
 
@@ -252,3 +275,69 @@ def set_last_digest_time(timestamp=None):
             "INSERT OR REPLACE INTO digest_meta (key, value) VALUES (?, ?)",
             ('last_digest_time', timestamp or _now()),
         )
+
+
+def get_user_script_revisions():
+    """Return {title: rev_id} for every tracked user script, used to diff
+    against a fresh SQL scan without re-fetching unchanged pages."""
+    with connect() as conn:
+        rows = conn.execute("SELECT title, rev_id FROM user_scripts")
+        return {row['title']: row['rev_id'] for row in rows}
+
+
+def upsert_user_script(title, username, script_type, page_id, rev_id, rev_timestamp,
+                       content):
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_scripts "
+            "(title, username, script_type, page_id, rev_id, rev_timestamp, content, "
+            "updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (title, username, script_type, page_id, rev_id, rev_timestamp, content,
+             _now()),
+        )
+
+
+def delete_user_scripts(titles):
+    if not titles:
+        return
+    with connect() as conn:
+        conn.executemany(
+            "DELETE FROM user_scripts WHERE title = ?",
+            [(t,) for t in titles],
+        )
+
+
+def upsert_user_activity(username, last_edit):
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO user_activity (username, last_edit, updated) "
+            "VALUES (?, ?, ?)",
+            (username, last_edit, _now()),
+        )
+
+
+def get_activity_usernames():
+    with connect() as conn:
+        rows = conn.execute("SELECT username FROM user_activity")
+        return {row['username'] for row in rows}
+
+
+def delete_user_activity(usernames):
+    if not usernames:
+        return
+    with connect() as conn:
+        conn.executemany(
+            "DELETE FROM user_activity WHERE username = ?",
+            [(u,) for u in usernames],
+        )
+
+
+def get_active_user_count(days):
+    """Count users whose last plwiki edit is within `days` days of now."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime('%Y%m%d%H%M%S')
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM user_activity WHERE last_edit >= ?",
+            (cutoff,),
+        ).fetchone()
+        return row['n']

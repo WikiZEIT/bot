@@ -151,10 +151,31 @@ source). Change params by editing the template, not the marker. Subpages stay fu
   migration)` entry — never edit or renumber an applied one. Tables:
   `mentor_params` (last seen template params per mentor, plus the `page_url` of the page the
   template was found on), `mentee_membership` (per-mentor
-  mentee roster with `first_seen` / `last_seen`), `digest_meta` (last sent digest timestamp).
+  mentee roster with `first_seen` / `last_seen`), `digest_meta` (last sent digest timestamp),
+  `user_scripts` and `user_activity` (see `userscripts.py` below).
   `update_mentor(...)` atomically reconciles the roster and returns the `(added, removed)` sets.
 - `lock.py` — `run_lock()`, the cross-process mutex that keeps two overlapping runs from editing
   the same page (see [Run locking](#run-locking)). Unit-tested by `test_lock.py`.
+- `userscripts.py` — standalone daily job, independent of the `bot.py` category sweep. Mirrors
+  every Polish Wikipedia user skin-script page (`common.js`, `vector.js`, `vector-2022.js`,
+  `monobook.js`, `minerva.js`, `timeless.js`, `modern.js`, `cologneblue.js`) into
+  `~/state/bot.db`, so later tooling can inspect script usage without hitting Wikimedia servers.
+  Discovery queries the replica's `page`/`revision` tables directly (`user_scripts` table) —
+  `pywikibot.pagegenerators` has no server-side title-suffix filter, so it would mean pulling
+  every page in the user namespace from the API just to discard almost all of them. `pywikibot`
+  is only used afterwards, via `Site.preloadpages(pages, groupsize=None)`, to fetch content for
+  pages whose last revision changed (`groupsize=None` resolves to `Site.maxlimit`: 500 for a
+  flagged bot, 50 otherwise — self-adjusting, unlike `pagegenerators.PreloadingGenerator`, whose
+  default `groupsize=50` stays capped at 50 even for high-limit accounts unless overridden).
+  Pages whose revision is unchanged are skipped; pages that disappeared from the replica (deleted,
+  renamed, or no longer matching a suffix) are removed from `user_scripts`. Each run also looks up
+  every tracked user's most recent plwiki edit (reusing `podopieczni.fetch_user_info_sql`) into
+  `user_activity`, so `db.get_active_user_count(days)` can report how many tracked users are
+  still active; users with no surviving script page are pruned from `user_activity` too. Takes its
+  own lock at `~/state/userscripts.lock` via `lock.run_lock()` (a separate run never touches wiki
+  pages, so it can't deadlock with `bot.py`'s edit-conflict concern, but must still not race itself
+  over `bot.db`). Unit-tested by `test_userscripts.py` (pure title/diff logic) and `test_db.py`
+  (the two new tables).
 - `state.py` — legacy generic JSON store; currently unused, kept for reference.
 - `parsing.py` — `find_template_in_text` (brace-counting template locator) and `parse_params`
   (top-level `|` / first `=` split that respects nested `{{...}}` and `[[...]]`). Pure stdlib;
@@ -244,6 +265,9 @@ python bot.py --migrate    # populate ~/state/bot.db from the current wiki state
 python bot.py --summary --wait-for-lock 3600
                            # wait up to an hour for a concurrent run to finish
                            # instead of skipping this one (see Run locking)
+
+python userscripts.py                    # daily sync of user skin-script pages into bot.db
+python userscripts.py --wait-for-lock 600 # wait up to 10 minutes instead of skipping
 ```
 
 After deploying or upgrading the bot for the first time on a host where pages were rendered by a
@@ -362,11 +386,19 @@ toolforge-jobs run wikizeit-daily \
   --image python3.11 \
   --schedule '0 0 * * *' \
   --command '/data/project/wikizeit-bot/bot/venv/bin/python /data/project/wikizeit-bot/bot/bot.py --summary --wait-for-lock 3600'
+
+toolforge-jobs run wikizeit-userscripts-daily \
+  --image python3.11 \
+  --schedule '30 2 * * *' \
+  --command '/data/project/wikizeit-bot/bot/venv/bin/python /data/project/wikizeit-bot/bot/userscripts.py'
 ```
 
 Toolforge fires these when it schedules them, not at the minute given, so the two can overlap. The
 hourly job skips itself when the daily one is running; the daily job waits instead, because it must
-not be dropped — see [Run locking](#run-locking).
+not be dropped — see [Run locking](#run-locking). `wikizeit-userscripts-daily` is unrelated to the
+category sweep (it never touches wiki pages) and takes its own lock, so it doesn't need to
+coordinate with the other two; its schedule only avoids piling SQL replica load on top of the
+midnight `wikizeit-daily` run.
 
 Keep `user-config.py` and `user-password.py` in `/data/project/wikizeit-bot/` (outside the repo)
 and pass `--env PYWIKIBOT_DIR=/data/project/wikizeit-bot` to the jobs command so pywikibot finds
